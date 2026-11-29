@@ -49,7 +49,7 @@
 // Only the syscall header: switch.h drags typedefs that collide with rex.
 extern "C" {
 #include <switch/types.h>
-// libnx runtime internals used by the Switch exit in OnClosing.
+// libnx runtime internals used by the Switch exit in HardExitProcess.
 extern u32 __nx_applet_exit_mode;
 NX_NORETURN void __libnx_exit(int rc);
 void RexSwitchNeonProbe(void);
@@ -71,6 +71,31 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
+
+namespace {
+
+// Ends the process without subsystem teardown, which can deadlock on a host
+// lock still held by a guest thread that went away. Flush (not
+// ShutdownLogging, which frees loggers a straggler may still use); the OS
+// reclaims the rest.
+[[noreturn]] void HardExitProcess(int exit_code) {
+  rex::FlushLogging();
+#if REX_PLATFORM_SWITCH
+  // std::_Exit returns the NRO to hbloader with every guest, GPU and audio
+  // thread still alive, and hbmenu then crashes on heap pages those threads'
+  // stacks keep aliased. The process must end, and an application has to ask
+  // the system for it (svcExitProcess is reported as "closed because an error
+  // occurred"): with __nx_applet_exit_mode = 1, libnx closes the services and
+  // sends ISelfController::Exit. See windowed_app_main_switch.cpp.
+  std::fflush(nullptr);
+  __nx_applet_exit_mode = 1;
+  __libnx_exit(exit_code);
+#else
+  std::_Exit(exit_code);
+#endif
+}
+
+}  // namespace
 
 // --- ReXApp ---
 
@@ -568,25 +593,10 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   if (runtime_ && runtime_->kernel_state()) {
     runtime_->kernel_state()->TerminateTitle();
   }
-  // Hard-exit rather than run subsystem teardown, which can deadlock on a host
-  // lock still held by a straggler TerminateTitle left running. Flush (not
-  // ShutdownLogging, which frees loggers a straggler may still use); the OS
-  // reclaims the rest.
+  // Hard-exit rather than run subsystem teardown: a straggler TerminateTitle
+  // left running may still hold a host lock.
   REXLOG_INFO("Title terminated; hard-exiting process.");
-  rex::FlushLogging();
-#if REX_PLATFORM_SWITCH
-  // std::_Exit returns the NRO to hbloader with every guest, GPU and audio
-  // thread still alive, and hbmenu then crashes on heap pages those threads'
-  // stacks keep aliased. The process must end, and an application has to ask
-  // the system for it (svcExitProcess is reported as "closed because an error
-  // occurred"): with __nx_applet_exit_mode = 1, libnx closes the services and
-  // sends ISelfController::Exit. See windowed_app_main_switch.cpp.
-  std::fflush(nullptr);
-  __nx_applet_exit_mode = 1;
-  __libnx_exit(0);
-#else
-  std::_Exit(0);
-#endif
+  HardExitProcess(0);
 }
 
 bool ReXApp::OnCloseRequested(ui::UIEvent& e) {
