@@ -49,7 +49,7 @@
 // Only the syscall header: switch.h drags typedefs that collide with rex.
 extern "C" {
 #include <switch/types.h>
-// libnx runtime internals used by the Switch exit in OnClosing.
+// libnx runtime internals used by the Switch exit in HardExitProcess.
 extern u32 __nx_applet_exit_mode;
 NX_NORETURN void __libnx_exit(int rc);
 void RexSwitchNeonProbe(void);
@@ -71,6 +71,31 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
+
+namespace {
+
+// Ends the process without subsystem teardown, which can deadlock on a host
+// lock still held by a guest thread that went away. Flush (not
+// ShutdownLogging, which frees loggers a straggler may still use); the OS
+// reclaims the rest.
+[[noreturn]] void HardExitProcess(int exit_code) {
+  rex::FlushLogging();
+#if REX_PLATFORM_SWITCH
+  // std::_Exit returns the NRO to hbloader with every guest, GPU and audio
+  // thread still alive, and hbmenu then crashes on heap pages those threads'
+  // stacks keep aliased. The process must end, and an application has to ask
+  // the system for it (svcExitProcess is reported as "closed because an error
+  // occurred"): with __nx_applet_exit_mode = 1, libnx closes the services and
+  // sends ISelfController::Exit. See windowed_app_main_switch.cpp.
+  std::fflush(nullptr);
+  __nx_applet_exit_mode = 1;
+  __libnx_exit(exit_code);
+#else
+  std::_Exit(exit_code);
+#endif
+}
+
+}  // namespace
 
 // --- ReXApp ---
 
@@ -115,10 +140,29 @@ bool ReXApp::OnInitialize() {
     return true;
   }
 
-  if (!ConstructRuntime(*paths))
+  if (!ConstructRuntime(*paths)) {
+    if (runtime_) {
+      ExitAfterFailedLaunch();
+    }
     return false;
+  }
   LaunchModule();
   return true;
+}
+
+// A launch that fails after the runtime was constructed (no executable in the
+// game folder, an executable that does not load, a module that does not
+// start) used to fall into the normal teardown. That teardown is not safe with
+// a live runtime: AudioSystem::Shutdown force-terminates its worker thread,
+// and when the thread dies holding a kernel lock (seen: the object table
+// mutex, in XThread::Terminate -> ReleaseHandle) the teardown waits on that
+// lock forever. About one failed launch in ten ended as a window that stopped
+// responding. Same answer as OnClosing and a title that ends by itself: the
+// message has been shown, so flush the log and leave; the OS reclaims the
+// rest.
+void ReXApp::ExitAfterFailedLaunch() {
+  REXLOG_INFO("Launch failed; hard-exiting process.");
+  HardExitProcess(EXIT_FAILURE);
 }
 
 bool ReXApp::SetupEnvironment() {
@@ -518,8 +562,7 @@ void ReXApp::LaunchModule() {
     auto main_thread = runtime_->PrepareModuleLaunch();
     if (!main_thread) {
       REXLOG_ERROR("Failed to launch module");
-      app_context().QuitFromUIThread();
-      return;
+      ExitAfterFailedLaunch();
     }
 
     auto* graphics_system = runtime_->graphics_system();
@@ -538,8 +581,15 @@ void ReXApp::LaunchModule() {
       main_thread->Wait(0, 0, 0, nullptr);
       OnGuestThreadExit(main_thread.get());
       REXLOG_INFO("Execution complete");
-      if (!shutting_down_.load(std::memory_order_acquire)) {
-        app_context().CallInUIThread([this]() { app_context().QuitFromUIThread(); });
+      if (!shutting_down_.exchange(true, std::memory_order_acq_rel)) {
+        // The title ended on its own (e.g. XamLoaderTerminateTitle from a
+        // "quit to dashboard" menu entry). That ran TerminateTitle, so the
+        // same hazard as in OnClosing applies: a guest thread that went away
+        // holding a host lock (seen: the Windows loader lock) makes subsystem
+        // teardown hang in the first thread join (audio driver close).
+        // Hard-exit as the window-close path does; the OS reclaims the rest.
+        REXLOG_INFO("Title exited; hard-exiting process.");
+        HardExitProcess(0);
       }
     });
   });
@@ -550,6 +600,9 @@ std::function<void(PathConfig)> ReXApp::MakeResumeCallback() {
     if (shutting_down_.load(std::memory_order_acquire))
       return;
     if (!ConstructRuntime(std::move(paths))) {
+      if (runtime_) {
+        ExitAfterFailedLaunch();
+      }
       app_context().QuitFromUIThread();
       return;
     }
@@ -568,25 +621,10 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   if (runtime_ && runtime_->kernel_state()) {
     runtime_->kernel_state()->TerminateTitle();
   }
-  // Hard-exit rather than run subsystem teardown, which can deadlock on a host
-  // lock still held by a straggler TerminateTitle left running. Flush (not
-  // ShutdownLogging, which frees loggers a straggler may still use); the OS
-  // reclaims the rest.
+  // Hard-exit rather than run subsystem teardown: a straggler TerminateTitle
+  // left running may still hold a host lock.
   REXLOG_INFO("Title terminated; hard-exiting process.");
-  rex::FlushLogging();
-#if REX_PLATFORM_SWITCH
-  // std::_Exit returns the NRO to hbloader with every guest, GPU and audio
-  // thread still alive, and hbmenu then crashes on heap pages those threads'
-  // stacks keep aliased. The process must end, and an application has to ask
-  // the system for it (svcExitProcess is reported as "closed because an error
-  // occurred"): with __nx_applet_exit_mode = 1, libnx closes the services and
-  // sends ISelfController::Exit. See windowed_app_main_switch.cpp.
-  std::fflush(nullptr);
-  __nx_applet_exit_mode = 1;
-  __libnx_exit(0);
-#else
-  std::_Exit(0);
-#endif
+  HardExitProcess(0);
 }
 
 bool ReXApp::OnCloseRequested(ui::UIEvent& e) {
@@ -680,8 +718,12 @@ void ReXApp::OnDestroy() {
     window_->RemoveInputListener(this);
     window_->RemoveListener(this);
   }
-  window_.reset();
+  // Runtime first: the input drivers still hold a pointer to the window and
+  // detach from it in their destructors. On a guest-initiated exit the window
+  // is never closed (no OnClosing), so destroying it first left them calling
+  // RemoveInputListener on freed memory (heap corruption, 0xC0000374).
   runtime_.reset();
+  window_.reset();
 }
 
 void ReXApp::SetGuestFrameStats(ui::DebugOverlayDialog::FrameStatsProvider provider) {
